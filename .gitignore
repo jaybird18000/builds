@@ -1,0 +1,13 @@
+# Ignore actual binary files, keep symlinks
+*.elf
+*.map
+*.bin.bak
+*.json.bak
+
+# IDE and OS files
+.vscode/
+.DS_Store
+*.swp
+*.swo
+__pycache__/
+*.pyc
