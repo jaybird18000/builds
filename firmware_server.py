@@ -11,6 +11,7 @@ Default port: 8000
 
 import http.server
 import socketserver
+import socket
 import os
 import json
 import sys
@@ -135,10 +136,12 @@ def main():
     if not BUILDS_DIR.exists():
         print(f"Error: Builds directory not found at {BUILDS_DIR}")
         sys.exit(1)
-    
+
+    hostname = socket.gethostname()
+    local_ip = socket.gethostbyname(hostname)
     print(f"Starting ESP32 OTA Firmware Server")
     print(f"Serving files from: {BUILDS_DIR}")
-    print(f"Listening on port {port}...")
+    print(f"Listening on IP {local_ip} port {port}...")
     print()
     print("Endpoints:")
     print(f"  GET /metadata.json              - Firmware version metadata")
@@ -146,7 +149,7 @@ def main():
     print(f"  GET /slave/r33-slave.bin        - Slave firmware binary")
     print()
     print("Configuration URL for ESP32:")
-    print(f"  http://<your_laptop_ip>:{port}")
+    print(f"  http://{local_ip}:{port}")
     print()
     print("Press Ctrl+C to stop the server")
     print()
