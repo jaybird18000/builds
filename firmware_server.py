@@ -16,10 +16,43 @@ import os
 import json
 import sys
 from pathlib import Path
+import psutil
+from zeroconf import Zeroconf, ServiceInfo
 
 # Configuration
 DEFAULT_PORT = 8000
 BUILDS_DIR = Path(__file__).parent
+OTA_MDNS_HOSTNAME = "r33-ota.local."
+OTA_MDNS_SERVICE_NAME = "R33 OTA._http._tcp.local."
+WIFI_INTERFACE_PATTERNS = ("wi-fi", "wifi", "wireless", "wlan", "802.11")
+
+
+def get_local_ip():
+    """Prefer an active Wi-Fi IPv4 address, then fall back to the default route."""
+    interface_addresses = psutil.net_if_addrs()
+    interface_status = psutil.net_if_stats()
+
+    for interface_name, addresses in interface_addresses.items():
+        is_wifi = any(pattern in interface_name.lower() for pattern in WIFI_INTERFACE_PATTERNS)
+        is_active = interface_status.get(interface_name)
+
+        if not is_wifi or not is_active or not is_active.isup:
+            continue
+
+        for address in addresses:
+            if (
+                address.family == socket.AF_INET
+                and not address.address.startswith("127.")
+                and not address.address.startswith("169.254.")
+            ):
+                return address.address
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("8.8.8.8", 80))
+        return probe.getsockname()[0]
+    finally:
+        probe.close()
 
 class FirmwareRequestHandler(http.server.SimpleHTTPRequestHandler):
     """Custom request handler for firmware server"""
@@ -33,11 +66,30 @@ class FirmwareRequestHandler(http.server.SimpleHTTPRequestHandler):
         if self.path == '/metadata.json':
             self.serve_metadata()
             return
+
+        # Health check used by the ESP32 to show server status
+        if self.path == '/health':
+            self.serve_health()
+            return
         
         # Serve files from builds directory
         self.directory = str(BUILDS_DIR)
         super().do_GET()
     
+    def serve_health(self):
+        """Report that the OTA firmware server is running"""
+        payload = json.dumps({
+            "status": "ok",
+            "service": "r33-ota",
+            "port": self.server.server_port
+        }).encode('utf-8')
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', len(payload))
+        self.send_header('Cache-Control', 'no-cache')
+        self.end_headers()
+        self.wfile.write(payload)
+
     def serve_metadata(self):
         """Serve firmware metadata from metadata.json file"""
         metadata_file = BUILDS_DIR / "metadata.json"
@@ -51,9 +103,9 @@ class FirmwareRequestHandler(http.server.SimpleHTTPRequestHandler):
                 if "versions" in metadata:
                     for device in metadata["versions"]:
                         if "url" in metadata["versions"][device]:
-                            # Replace placeholder IP with actual server address
+                            # Advertise a stable hostname while IP URLs remain valid input.
                             url = metadata["versions"][device]["url"]
-                            url = url.replace("YOUR_LAPTOP_IP", self.server.server_name)
+                            url = url.replace("YOUR_LAPTOP_IP", OTA_MDNS_HOSTNAME.rstrip("."))
                             url = url.replace("8000", str(self.server.server_port))
                             metadata["versions"][device]["url"] = url
                         
@@ -85,14 +137,14 @@ class FirmwareRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "r33-master": {
                     "latest": "1.0.1",
                     "url": "http://{0}:{1}/master/r33-master.bin".format(
-                        self.server.server_name, self.server.server_port
+                        OTA_MDNS_HOSTNAME.rstrip("."), self.server.server_port
                     ),
                     "size": self.get_file_size("master/r33-master.bin")
                 },
                 "r33-slave": {
                     "latest": "1.0.1",
                     "url": "http://{0}:{1}/slave/r33-slave.bin".format(
-                        self.server.server_name, self.server.server_port
+                        OTA_MDNS_HOSTNAME.rstrip("."), self.server.server_port
                     ),
                     "size": self.get_file_size("slave/r33-slave.bin")
                 }
@@ -137,28 +189,46 @@ def main():
         print(f"Error: Builds directory not found at {BUILDS_DIR}")
         sys.exit(1)
 
-    hostname = socket.gethostname()
-    local_ip = socket.gethostbyname(hostname)
+    local_ip = get_local_ip()
     print(f"Starting ESP32 OTA Firmware Server")
+    print(f"WIFI network needs to be designated as private on this laptop")
+    print(f"If not private, mdns/GET xxx may not work correctly")
     print(f"Serving files from: {BUILDS_DIR}")
     print(f"Listening on IP {local_ip} port {port}...")
     print()
     print("Endpoints:")
     print(f"  GET /metadata.json              - Firmware version metadata")
+    print(f"  GET /health                     - Server health check")
     print(f"  GET /master/r33-master.bin      - Master firmware binary")
     print(f"  GET /slave/r33-slave.bin        - Slave firmware binary")
     print()
     print("Configuration URL for ESP32:")
     print(f"  http://{local_ip}:{port}")
+    print(f"  http://{OTA_MDNS_HOSTNAME.rstrip('.')}:{port}")
     print()
     print("Press Ctrl+C to stop the server")
     print()
     
     try:
         with socketserver.TCPServer(("", port), FirmwareRequestHandler) as httpd:
-            httpd.server_name = "localhost"  # Will be overridden by client
+            httpd.server_name = OTA_MDNS_HOSTNAME.rstrip(".")
             httpd.server_port = port
-            httpd.serve_forever()
+            service_info = ServiceInfo(
+                "_http._tcp.local.",
+                OTA_MDNS_SERVICE_NAME,
+                addresses=[socket.inet_aton(local_ip)],
+                port=port,
+                properties={"path": "/metadata.json"},
+                server=OTA_MDNS_HOSTNAME,
+            )
+            zeroconf = Zeroconf()
+            zeroconf.register_service(service_info)
+            print(f"Advertising mDNS service at http://{OTA_MDNS_HOSTNAME.rstrip('.')}:{port}")
+            try:
+                httpd.serve_forever()
+            finally:
+                zeroconf.unregister_service(service_info)
+                zeroconf.close()
     except KeyboardInterrupt:
         print("\nServer stopped.")
         sys.exit(0)
